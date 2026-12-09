@@ -62,6 +62,7 @@ def load_models() -> Tuple[AutoModel, whisper.Whisper, str]:
     indicf5_model = AutoModel.from_pretrained(
         INDICF5_MODEL_ID,
         trust_remote_code=True,
+        low_cpu_mem_usage=False,
     ).to(device)
     if hasattr(indicf5_model, "eval"):
         indicf5_model.eval()
