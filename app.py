@@ -7,7 +7,12 @@ audio transcription.
 
 from contextlib import contextmanager
 from datetime import datetime
+import inspect
 import os
+import re
+import shutil
+import subprocess
+import tempfile
 from typing import List, Optional, Tuple
 
 # Disable TensorFlow/Flax backends in transformers before importing it so Colab's
@@ -32,8 +37,67 @@ OUTPUT_AUDIO_DIR = "/content/drive/MyDrive/Voice_Cloning_Studio/Generated_Audio"
 INDICF5_MODEL_ID = "ai4bharat/IndicF5"
 WHISPER_MODEL_SIZE = "base"
 OUTPUT_SAMPLE_RATE = 24000
-SUPPORTED_AUDIO_EXTENSIONS = (".wav", ".mp3")
+SUPPORTED_AUDIO_EXTENSIONS = (
+    ".wav",
+    ".mp3",
+    ".m4a",
+    ".ogg",
+    ".flac",
+    ".aac",
+    ".opus",
+    ".webm",
+)
 SUPPORTED_LANGUAGES = ["Marathi", "Hindi", "English"]
+
+STUDIO_CSS = """
+.gradio-container {
+    color-scheme: light !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    --body-background-fill: #ffffff;
+    --background-fill-primary: #ffffff;
+    --background-fill-secondary: #f8fafc;
+    --block-background-fill: #ffffff;
+    --input-background-fill: #ffffff;
+    --body-text-color: #000000;
+    --body-text-color-subdued: #111827;
+    --block-label-text-color: #000000;
+    --block-title-text-color: #000000;
+    --block-info-text-color: #111827;
+    --input-placeholder-color: #4b5563;
+}
+.gradio-container h1,
+.gradio-container h2,
+.gradio-container h3,
+.gradio-container p,
+.gradio-container label,
+.gradio-container span,
+.gradio-container .prose,
+.gradio-container input,
+.gradio-container textarea,
+.gradio-container select,
+.gradio-container button.secondary,
+.gradio-container a.secondary,
+.header-actions a,
+.header-actions button {
+    color: #000000 !important;
+}
+.gradio-container button.primary {
+    color: #ffffff !important;
+}
+.header-row {
+    align-items: center !important;
+}
+.header-actions {
+    display: flex !important;
+    justify-content: flex-end !important;
+    align-items: center !important;
+}
+.header-actions > div {
+    justify-content: flex-end !important;
+    gap: 8px !important;
+}
+"""
 
 
 def ensure_directories() -> None:
@@ -43,7 +107,7 @@ def ensure_directories() -> None:
 
 
 def get_available_voices() -> List[str]:
-    """Return a sorted list of .wav and .mp3 filenames in REF_VOICES_DIR."""
+    """Return a sorted list of supported audio filenames in REF_VOICES_DIR."""
     ensure_directories()
     files = [
         filename
@@ -54,10 +118,56 @@ def get_available_voices() -> List[str]:
     return sorted(files, key=str.lower)
 
 
-def refresh_voices() -> gr.Dropdown:
+def refresh_voices() -> Tuple[dict, str]:
     """Refresh the reference voice dropdown choices from Google Drive."""
     voices = get_available_voices()
-    return gr.Dropdown(choices=voices, value=voices[0] if voices else None)
+    if voices:
+        status = f"Found {len(voices)} reference voice(s) in {REF_VOICES_DIR}."
+    else:
+        status = (
+            f"No audio files found in {REF_VOICES_DIR}. "
+            "Upload or record a reference voice below, or add files to Drive and click Refresh Voices."
+        )
+    return gr.update(choices=voices, value=voices[0] if voices else None), status
+
+
+def convert_audio_to_wav(src_path: str, dst_path: str) -> None:
+    """Convert any supported audio file into a mono 24kHz WAV file via ffmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            src_path,
+            "-ac",
+            "1",
+            "-ar",
+            str(OUTPUT_SAMPLE_RATE),
+            dst_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if result.returncode == 0 and os.path.isfile(dst_path):
+            return
+
+    if src_path.lower().endswith(".wav"):
+        shutil.copy2(src_path, dst_path)
+        return
+
+    data, sample_rate = sf.read(src_path, dtype="float32")
+    if data.ndim > 1:
+        data = np.mean(data, axis=1)
+    sf.write(dst_path, data, samplerate=sample_rate)
+
+
+def sanitize_voice_filename(raw_name: Optional[str]) -> str:
+    """Return a safe .wav filename for a newly saved reference voice."""
+    cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", (raw_name or "").strip()).strip("_")
+    if not cleaned:
+        cleaned = f"voice_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    if not cleaned.lower().endswith(".wav"):
+        cleaned = f"{cleaned}.wav"
+    return cleaned
 
 
 @contextmanager
@@ -143,6 +253,48 @@ def create_voice_studio_app(
 ) -> gr.Blocks:
     """Build and configure the Gradio Blocks web interface."""
 
+    def save_reference_voice(
+        uploaded_audio_path: Optional[str],
+        custom_name: str,
+    ) -> Tuple[dict, Optional[str], str, str]:
+        """Save an uploaded or recorded audio clip to REF_VOICES_DIR as WAV."""
+        ensure_directories()
+
+        if not uploaded_audio_path or not os.path.isfile(uploaded_audio_path):
+            voices = get_available_voices()
+            return (
+                gr.update(choices=voices, value=voices[0] if voices else None),
+                uploaded_audio_path,
+                custom_name,
+                "Error: Please upload or record a reference audio clip first.",
+            )
+
+        target_filename = sanitize_voice_filename(custom_name)
+        target_path = os.path.join(REF_VOICES_DIR, target_filename)
+        if os.path.exists(target_path):
+            stem = target_filename[:-4]
+            target_filename = f"{stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wav"
+            target_path = os.path.join(REF_VOICES_DIR, target_filename)
+
+        try:
+            convert_audio_to_wav(uploaded_audio_path, target_path)
+        except Exception as exc:
+            voices = get_available_voices()
+            return (
+                gr.update(choices=voices, value=voices[0] if voices else None),
+                uploaded_audio_path,
+                custom_name,
+                f"Error saving reference voice: {exc}",
+            )
+
+        voices = get_available_voices()
+        return (
+            gr.update(choices=voices, value=target_filename),
+            None,
+            "",
+            f"Reference voice added and saved to Google Drive: {target_path}",
+        )
+
     def generate_voice(
         language: str,
         voice_filename: Optional[str],
@@ -155,7 +307,7 @@ def create_voice_studio_app(
         if not voice_filename:
             return (
                 None,
-                f"Error: No reference voice selected. Add .wav or .mp3 files to {REF_VOICES_DIR} and click Refresh Voices.",
+                f"Error: No reference voice selected. Upload a clip below or add audio files to {REF_VOICES_DIR} and click Refresh Voices.",
             )
 
         ref_audio_path = os.path.join(REF_VOICES_DIR, voice_filename)
@@ -166,34 +318,53 @@ def create_voice_studio_app(
         if not cleaned_target_text:
             return None, "Error: Please enter target text to speak."
 
-        # Auto-transcribe with Whisper if the user left the transcript blank.
-        transcript_text = (ref_transcript or "").strip()
-        auto_transcribed = False
-        if not transcript_text:
+        # Convert non-WAV reference files (e.g. .mp3/.m4a/.ogg) to a temporary 24kHz WAV
+        # for reliable loading with IndicF5 while keeping Drive files untouched.
+        temp_wav_path: Optional[str] = None
+        effective_ref_path = ref_audio_path
+        if not ref_audio_path.lower().endswith(".wav"):
             try:
-                transcript_text = transcribe_audio(
-                    ref_audio_path, whisper_model, device
-                )
-                auto_transcribed = True
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                    temp_wav_path = tmp.name
+                convert_audio_to_wav(ref_audio_path, temp_wav_path)
+                effective_ref_path = temp_wav_path
             except Exception as exc:
-                return None, f"Error during Whisper transcription: {exc}"
+                if temp_wav_path and os.path.isfile(temp_wav_path):
+                    os.remove(temp_wav_path)
+                return None, f"Error preparing reference audio: {exc}"
 
-            if not transcript_text:
-                return (
-                    None,
-                    "Error: Whisper produced an empty transcript. Please enter the reference transcript manually.",
-                )
-
-        # Run IndicF5 zero-shot voice cloning synthesis.
         try:
-            with torch.inference_mode():
-                raw_audio = indicf5_model(
-                    cleaned_target_text,
-                    ref_audio_path=ref_audio_path,
-                    ref_text=transcript_text,
-                )
-        except Exception as exc:
-            return None, f"Error during voice generation: {exc}"
+            # Auto-transcribe with Whisper if the user left the transcript blank.
+            transcript_text = (ref_transcript or "").strip()
+            auto_transcribed = False
+            if not transcript_text:
+                try:
+                    transcript_text = transcribe_audio(
+                        effective_ref_path, whisper_model, device
+                    )
+                    auto_transcribed = True
+                except Exception as exc:
+                    return None, f"Error during Whisper transcription: {exc}"
+
+                if not transcript_text:
+                    return (
+                        None,
+                        "Error: Whisper produced an empty transcript. Please enter the reference transcript manually.",
+                    )
+
+            # Run IndicF5 zero-shot voice cloning synthesis.
+            try:
+                with torch.inference_mode():
+                    raw_audio = indicf5_model(
+                        cleaned_target_text,
+                        ref_audio_path=effective_ref_path,
+                        ref_text=transcript_text,
+                    )
+            except Exception as exc:
+                return None, f"Error during voice generation: {exc}"
+        finally:
+            if temp_wav_path and os.path.isfile(temp_wav_path):
+                os.remove(temp_wav_path)
 
         audio_float32 = convert_to_float32(raw_audio)
 
@@ -219,14 +390,34 @@ def create_voice_studio_app(
 
     initial_voices = get_available_voices()
 
-    with gr.Blocks(
-        title="My Personal Voice Cloning Studio (Marathi, Hindi, English)"
-    ) as demo:
-        gr.Markdown(
-            "# My Personal Voice Cloning Studio (Marathi, Hindi, English)\n"
-            f"Reference Voices Folder: `{REF_VOICES_DIR}`  \n"
-            f"Generated Audio Folder: `{OUTPUT_AUDIO_DIR}`"
-        )
+    blocks_kwargs = {
+        "title": "My Personal Voice Cloning Studio (Marathi, Hindi, English)",
+    }
+    launch_params = inspect.signature(gr.Blocks.launch).parameters
+    blocks_params = inspect.signature(gr.Blocks.__init__).parameters
+    if "css" in blocks_params and "css" not in launch_params:
+        blocks_kwargs["css"] = STUDIO_CSS
+    if "theme" in blocks_params and "theme" not in launch_params:
+        blocks_kwargs["theme"] = gr.themes.Soft()
+
+    with gr.Blocks(**blocks_kwargs) as demo:
+        with gr.Row(elem_classes=["header-row"]):
+            with gr.Column(scale=3):
+                gr.Markdown(
+                    "# 🎙️ My Personal Voice Cloning Studio (Marathi, Hindi, English)"
+                )
+            with gr.Column(scale=2, elem_classes=["header-actions"]):
+                with gr.Row():
+                    gr.Button(
+                        "📁 Reference Voices",
+                        link="https://drive.google.com/drive/search?q=Reference_Voices",
+                        size="sm",
+                    )
+                    gr.Button(
+                        "🎵 Generated Audio",
+                        link="https://drive.google.com/drive/search?q=Generated_Audio",
+                        size="sm",
+                    )
 
         with gr.Row():
             language_selector = gr.Radio(
@@ -239,11 +430,29 @@ def create_voice_studio_app(
             voice_dropdown = gr.Dropdown(
                 choices=initial_voices,
                 value=initial_voices[0] if initial_voices else None,
-                label="Reference Voice (.wav / .mp3)",
+                label="Reference Voice (.wav / .mp3 / .m4a / .ogg)",
                 interactive=True,
                 scale=4,
             )
             refresh_button = gr.Button("🔄 Refresh Voices", scale=1)
+
+        with gr.Accordion("➕ Add New Reference Voice (Upload or Record)", open=True):
+            with gr.Row():
+                new_voice_audio = gr.Audio(
+                    label="Upload or Record Audio (5–10 sec)",
+                    sources=["upload", "microphone"],
+                    type="filepath",
+                    scale=3,
+                )
+                with gr.Column(scale=2):
+                    new_voice_name = gr.Textbox(
+                        label="Voice Name (optional)",
+                        placeholder="e.g. my_marathi_voice",
+                    )
+                    save_voice_button = gr.Button(
+                        "➕ Add Voice to Drive",
+                        variant="secondary",
+                    )
 
         ref_transcript_box = gr.Textbox(
             label="Reference Audio Transcript",
@@ -274,7 +483,13 @@ def create_voice_studio_app(
         refresh_button.click(
             fn=refresh_voices,
             inputs=None,
-            outputs=voice_dropdown,
+            outputs=[voice_dropdown, status_box],
+        )
+
+        save_voice_button.click(
+            fn=save_reference_voice,
+            inputs=[new_voice_audio, new_voice_name],
+            outputs=[voice_dropdown, new_voice_audio, new_voice_name, status_box],
         )
 
         generate_button.click(
@@ -296,11 +511,19 @@ def main() -> None:
     ensure_directories()
     indicf5_model, whisper_model, device = load_models()
     demo = create_voice_studio_app(indicf5_model, whisper_model, device)
-    demo.launch(
-        share=True,
-        debug=True,
-        allowed_paths=[REF_VOICES_DIR, OUTPUT_AUDIO_DIR],
-    )
+
+    launch_kwargs = {
+        "share": True,
+        "debug": True,
+        "allowed_paths": [REF_VOICES_DIR, OUTPUT_AUDIO_DIR],
+    }
+    launch_params = inspect.signature(demo.launch).parameters
+    if "css" in launch_params:
+        launch_kwargs["css"] = STUDIO_CSS
+    if "theme" in launch_params:
+        launch_kwargs["theme"] = gr.themes.Soft()
+
+    demo.launch(**launch_kwargs)
 
 
 if __name__ == "__main__":
