@@ -5,6 +5,7 @@ IndicF5 zero-shot TTS model and OpenAI's Whisper for automatic reference
 audio transcription.
 """
 
+from contextlib import contextmanager
 from datetime import datetime
 import os
 from typing import List, Optional, Tuple
@@ -19,7 +20,7 @@ import gradio as gr
 import numpy as np
 import soundfile as sf
 import torch
-from transformers import AutoModel
+from transformers import AutoModel, modeling_utils
 import whisper
 
 # ---------------------------------------------------------------------------
@@ -59,17 +60,48 @@ def refresh_voices() -> gr.Dropdown:
     return gr.Dropdown(choices=voices, value=voices[0] if voices else None)
 
 
+@contextmanager
+def _no_empty_weights(*_args, **_kwargs):
+    """No-op replacement for init_empty_weights so IndicF5 vocoder avoids meta tensors."""
+    yield
+
+
 def load_models() -> Tuple[AutoModel, whisper.Whisper, str]:
     """Load IndicF5 and Whisper models onto CUDA if available, else CPU."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Loading models on device: {device}")
 
     print(f"Loading {INDICF5_MODEL_ID}...")
-    indicf5_model = AutoModel.from_pretrained(
-        INDICF5_MODEL_ID,
-        trust_remote_code=True,
-        low_cpu_mem_usage=False,
-    ).to(device)
+    # Prevent transformers/accelerate from instantiating IndicF5's Vocos vocoder on the
+    # meta device during __init__ (which breaks vocoder.eval().to(device)).
+    orig_tf_init = getattr(modeling_utils, "init_empty_weights", None)
+    if orig_tf_init is not None:
+        modeling_utils.init_empty_weights = _no_empty_weights
+
+    accel_mod = None
+    orig_accel_init = None
+    try:
+        import accelerate  # type: ignore
+
+        accel_mod = accelerate
+        orig_accel_init = getattr(accelerate, "init_empty_weights", None)
+        if orig_accel_init is not None:
+            accelerate.init_empty_weights = _no_empty_weights
+    except ImportError:
+        pass
+
+    try:
+        indicf5_model = AutoModel.from_pretrained(
+            INDICF5_MODEL_ID,
+            trust_remote_code=True,
+            low_cpu_mem_usage=False,
+        ).to(device)
+    finally:
+        if orig_tf_init is not None:
+            modeling_utils.init_empty_weights = orig_tf_init
+        if accel_mod is not None and orig_accel_init is not None:
+            accel_mod.init_empty_weights = orig_accel_init
+
     if hasattr(indicf5_model, "eval"):
         indicf5_model.eval()
 
