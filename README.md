@@ -8,4 +8,4 @@ Personal zero-shot voice cloning studio built with **AI4Bharat IndicF5**, **Open
 1. Click **Open In Colab** above (or double-click `start_studio.bat` on Windows).
 2. Click the **▶ Play** button (or press `Ctrl+F9`) to launch the studio and open the `.gradio.live` Web UI link.
 
-> **One-time setup:** Accept the model terms at [ai4bharat/IndicF5](https://huggingface.co/ai4bharat/IndicF5) and save your Hugging Face Read token in Colab **Secrets** (`🔑`) as `HF_TOKEN` so future launches require zero prompts.
+> **One-time setup:** Accept the model terms at [ai4bharat/IndicF5](https://huggingface.co/ai4bharat/IndicF5). On your very first run, paste your Hugging Face Read token once — it is automatically saved privately in your Google Drive (`Voice_Cloning_Studio/.hf_token`) so future runs never ask again!
