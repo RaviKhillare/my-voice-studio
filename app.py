@@ -257,7 +257,11 @@ def main() -> None:
     ensure_directories()
     indicf5_model, whisper_model, device = load_models()
     demo = create_voice_studio_app(indicf5_model, whisper_model, device)
-    demo.launch(share=True, debug=True)
+    demo.launch(
+        share=True,
+        debug=True,
+        allowed_paths=[REF_VOICES_DIR, OUTPUT_AUDIO_DIR],
+    )
 
 
 if __name__ == "__main__":
