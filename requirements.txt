@@ -3,5 +3,6 @@ gradio
 soundfile
 transformers>=4.57.6,<5
 openai-whisper
+indic-numtowords
 torch
 numpy

@@ -28,7 +28,7 @@ import gradio as gr
 import numpy as np
 import soundfile as sf
 import torch
-from transformers import AutoModel, modeling_utils
+from transformers import AutoModel, modeling_utils, pipeline
 import whisper
 
 # ---------------------------------------------------------------------------
@@ -40,6 +40,13 @@ OUTPUT_AUDIO_DIR = "/content/drive/MyDrive/Voice_Cloning_Studio/Generated_Audio"
 INDICF5_MODEL_ID = "ai4bharat/IndicF5"
 WHISPER_MODEL_SIZE = "turbo"
 WHISPER_FALLBACK_SIZE = "small"
+MARATHI_ASR_MODEL_ID = "steja/whisper-small-marathi"
+ASR_MODEL_CHOICES = [
+    "Whisper Small Marathi (Fine-tuned)",
+    "Whisper Turbo (Multilingual)",
+]
+DEFAULT_ASR_MODEL = "Whisper Small Marathi (Fine-tuned)"
+_MARATHI_ASR_PIPELINE = None
 OUTPUT_SAMPLE_RATE = 24000
 SESSION_START_TIME = time.time()
 COLAB_SESSION_WARN_HOURS = 3.5
@@ -77,7 +84,7 @@ SPEED_MODES: Dict[str, int] = {
     "Fast Draft (20 steps)": 20,
 }
 DEFAULT_SPEED_MODE = "High Quality (32 steps — Natural Flow)"
-_TRANSCRIPT_CACHE: Dict[Tuple[str, float, Optional[str]], str] = {}
+_TRANSCRIPT_CACHE: Dict[Tuple[str, float, Optional[str], str], str] = {}
 _WAV_CACHE_DIR = os.path.join(tempfile.gettempdir(), "voice_studio_wav_cache")
 
 STUDIO_CSS = """
@@ -85,6 +92,8 @@ STUDIO_CSS = """
     color-scheme: light !important;
     background-color: #ffffff !important;
     color: #000000 !important;
+    max-width: 1120px !important;
+    margin: 0 auto !important;
     --body-background-fill: #ffffff;
     --background-fill-primary: #ffffff;
     --background-fill-secondary: #f8fafc;
@@ -127,6 +136,17 @@ STUDIO_CSS = """
 .header-actions > div {
     justify-content: flex-end !important;
     gap: 8px !important;
+    flex-wrap: wrap !important;
+}
+@media (max-width: 768px) {
+    .header-row {
+        flex-direction: column !important;
+        align-items: stretch !important;
+    }
+    .header-actions,
+    .header-actions > div {
+        justify-content: flex-start !important;
+    }
 }
 """
 
@@ -316,22 +336,113 @@ def get_audio_duration_seconds(wav_path: str) -> float:
         return 0.0
 
 
-def get_prepared_ref_wav(ref_audio_path: str, clean_ref: bool = False) -> str:
-    """Return a cached mono 24kHz WAV path (optionally peak-normalized)."""
-    if ref_audio_path.lower().endswith(".wav") and not clean_ref:
-        return ref_audio_path
+def extract_best_speech_clip(
+    src_audio_path: str,
+    dst_wav_path: str,
+    target_sec: float = 8.5,
+) -> float:
+    """Extract the cleanest ~8.5s continuous speech window snapped to pauses."""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_wav = tmp.name
+
+    try:
+        convert_audio_to_wav(src_audio_path, tmp_wav)
+        audio, sr = sf.read(tmp_wav, dtype="float32")
+    finally:
+        if os.path.isfile(tmp_wav):
+            os.remove(tmp_wav)
+
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+
+    total_sec = len(audio) / float(sr) if sr > 0 else 0.0
+    if total_sec <= target_sec + 1.0:
+        sf.write(dst_wav_path, audio.astype(np.float32), samplerate=sr)
+        return total_sec
+
+    # Score sliding windows by active speech energy in 100ms frames so we pick a
+    # speech-rich 8.5s segment rather than leading/trailing silence.
+    frame_len = max(1, int(0.1 * sr))
+    num_frames = len(audio) // frame_len
+    trimmed = audio[: num_frames * frame_len].reshape(num_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(trimmed**2, axis=1))
+
+    win_frames = max(10, int(target_sec / 0.1))
+    if win_frames < num_frames:
+        # Cap per-frame RMS so loud spikes don't bias away from steady speech.
+        speech_thresh = max(0.008, float(np.percentile(frame_rms, 75)) * 0.20)
+        is_speech = (frame_rms > speech_thresh).astype(np.float32)
+        window_scores = np.convolve(is_speech, np.ones(win_frames), mode="valid")
+        best_start_frame = int(np.argmax(window_scores))
+        best_end_frame = best_start_frame + win_frames
+
+        # Snap start/end slightly within +/-0.8s to the quietest pause frame.
+        search_margin = min(8, best_start_frame)
+        if search_margin > 0:
+            s_slice = frame_rms[best_start_frame - search_margin : best_start_frame + 4]
+            best_start_frame = (best_start_frame - search_margin) + int(np.argmin(s_slice))
+
+        end_margin = min(8, num_frames - best_end_frame)
+        if end_margin > 0:
+            e_slice = frame_rms[max(0, best_end_frame - 4) : best_end_frame + end_margin]
+            best_end_frame = max(0, best_end_frame - 4) + int(np.argmin(e_slice))
+
+        clip = audio[best_start_frame * frame_len : best_end_frame * frame_len]
+    else:
+        clip = audio[: int(target_sec * sr)]
+
+    sf.write(dst_wav_path, clip.astype(np.float32), samplerate=sr)
+    return len(clip) / float(sr)
+
+
+def get_prepared_ref_wav(
+    ref_audio_path: str,
+    clean_ref: bool = False,
+    auto_shorten_long: bool = False,
+) -> Tuple[str, bool]:
+    """Return (prepared_wav_path, was_auto_shortened) cached in temp dir."""
+    if ref_audio_path.lower().endswith(".wav") and not clean_ref and not auto_shorten_long:
+        return ref_audio_path, False
 
     os.makedirs(_WAV_CACHE_DIR, exist_ok=True)
     mtime_tag = int(os.path.getmtime(ref_audio_path))
     base_name = os.path.splitext(os.path.basename(ref_audio_path))[0]
     safe_base = re.sub(r"[^A-Za-z0-9_\-]+", "_", base_name)
+
+    duration = get_audio_duration_seconds(ref_audio_path)
+    if auto_shorten_long and (duration <= 0.0 or duration > 11.5):
+        cached_short = os.path.join(_WAV_CACHE_DIR, f"{safe_base}_{mtime_tag}_8s.wav")
+        if not os.path.isfile(cached_short):
+            actual_dur = extract_best_speech_clip(ref_audio_path, cached_short, target_sec=8.5)
+            if clean_ref:
+                _normalize_wav_volume(cached_short)
+            if actual_dur > 0.0 and duration > 11.5:
+                return cached_short, True
+        else:
+            if get_audio_duration_seconds(cached_short) < duration - 0.5:
+                return cached_short, True
+
     mode_tag = "norm" if clean_ref else "raw"
     cached_wav = os.path.join(_WAV_CACHE_DIR, f"{safe_base}_{mtime_tag}_{mode_tag}.wav")
     if not os.path.isfile(cached_wav):
         convert_audio_to_wav(ref_audio_path, cached_wav)
         if clean_ref:
             _normalize_wav_volume(cached_wav)
-    return cached_wav
+    return cached_wav, False
+
+
+def get_marathi_asr_pipeline(device: str):
+    """Lazy-load fine-tuned Marathi Whisper ASR pipeline on first use."""
+    global _MARATHI_ASR_PIPELINE
+    if _MARATHI_ASR_PIPELINE is None:
+        print(f"Loading Marathi ASR model '{MARATHI_ASR_MODEL_ID}'...")
+        pipe_device = 0 if device == "cuda" else -1
+        _MARATHI_ASR_PIPELINE = pipeline(
+            "automatic-speech-recognition",
+            model=MARATHI_ASR_MODEL_ID,
+            device=pipe_device,
+        )
+    return _MARATHI_ASR_PIPELINE
 
 
 def transcribe_audio(
@@ -339,28 +450,70 @@ def transcribe_audio(
     whisper_model: whisper.Whisper,
     device: str,
     language_code: Optional[str] = None,
+    asr_model_choice: str = DEFAULT_ASR_MODEL,
 ) -> Tuple[str, bool]:
-    """Transcribe reference audio with OpenAI Whisper, returning (text, from_cache)."""
+    """Transcribe reference audio using Marathi fine-tuned Whisper or Whisper Turbo."""
     mtime = os.path.getmtime(audio_path)
-    cache_key = (audio_path, mtime, language_code)
+    use_marathi_finetuned = (
+        asr_model_choice == "Whisper Small Marathi (Fine-tuned)"
+        and language_code == "mr"
+    )
+    model_tag = "mr_ft" if use_marathi_finetuned else "turbo"
+    cache_key = (audio_path, mtime, language_code, model_tag)
     if cache_key in _TRANSCRIPT_CACHE:
         return _TRANSCRIPT_CACHE[cache_key], True
 
-    transcribe_kwargs = {
-        "fp16": (device == "cuda"),
-        "task": "transcribe",
-        "condition_on_previous_text": False,
-    }
-    if language_code:
-        transcribe_kwargs["language"] = language_code
-        if language_code in WHISPER_INITIAL_PROMPTS:
-            transcribe_kwargs["initial_prompt"] = WHISPER_INITIAL_PROMPTS[language_code]
+    transcript = ""
+    if use_marathi_finetuned:
+        try:
+            asr_pipe = get_marathi_asr_pipeline(device)
+            res = asr_pipe(audio_path)
+            transcript = unicodedata.normalize("NFC", res.get("text", "")).strip()
+        except Exception as exc:
+            print(f"Marathi fine-tuned ASR fallback to Whisper Turbo ({exc})")
 
-    result = whisper_model.transcribe(audio_path, **transcribe_kwargs)
-    transcript = unicodedata.normalize("NFC", result.get("text", "")).strip()
+    if not transcript:
+        transcribe_kwargs = {
+            "fp16": (device == "cuda"),
+            "task": "transcribe",
+            "condition_on_previous_text": False,
+        }
+        if language_code:
+            transcribe_kwargs["language"] = language_code
+            if language_code in WHISPER_INITIAL_PROMPTS:
+                transcribe_kwargs["initial_prompt"] = WHISPER_INITIAL_PROMPTS[language_code]
+
+        result = whisper_model.transcribe(audio_path, **transcribe_kwargs)
+        transcript = unicodedata.normalize("NFC", result.get("text", "")).strip()
+
     if transcript:
         _TRANSCRIPT_CACHE[cache_key] = transcript
     return transcript, False
+
+
+def convert_numbers_to_indic_words(text: str, language: str) -> str:
+    """Convert ASCII/Devanagari integer numbers in Marathi/Hindi text to spoken words."""
+    if language not in ("Marathi", "Hindi"):
+        return text
+    lang_code = "mr" if language == "Marathi" else "hi"
+
+    try:
+        from indic_numtowords import num2words  # type: ignore
+    except ImportError:
+        return text
+
+    dev_to_ascii = str.maketrans("०१२३४५६७८९", "0123456789")
+
+    def _replace_num(match: re.Match) -> str:
+        raw_num = match.group(0).translate(dev_to_ascii)
+        if len(raw_num) > 12:
+            return match.group(0)
+        try:
+            return str(num2words(int(raw_num), lang=lang_code))
+        except Exception:
+            return match.group(0)
+
+    return re.sub(r"[0-9\u0966-\u096F]+", _replace_num, text)
 
 
 def normalize_ref_text(text: str) -> str:
@@ -374,10 +527,12 @@ def normalize_ref_text(text: str) -> str:
 
 
 def normalize_target_text(text: str, language: str) -> Tuple[str, Optional[str]]:
-    """Normalize Unicode/punctuation for IndicF5 and warn on Romanized text or digits."""
+    """Normalize Unicode/numbers/punctuation for IndicF5 and warn on Romanized text."""
     cleaned = unicodedata.normalize("NFC", re.sub(r"\s+", " ", (text or "")).strip())
     if not cleaned:
         return "", None
+
+    cleaned = convert_numbers_to_indic_words(cleaned, language)
 
     warnings_list: List[str] = []
     if language in ("Marathi", "Hindi"):
@@ -387,10 +542,6 @@ def normalize_target_text(text: str, language: str) -> Tuple[str, Optional[str]]
             warnings_list.append(
                 f"⚠️ Tip: You selected '{language}' but wrote in English/Roman letters. "
                 f"Write in Devanagari script (e.g. मराठीत लिहा) for natural {language} accent & flow."
-            )
-        if re.search(r"[0-9\u0966-\u096F]", cleaned):
-            warnings_list.append(
-                "⚠️ Tip: Write numbers in words (e.g. 'दहा' instead of '10') so IndicF5 pronounces them clearly."
             )
 
     if cleaned[-1] not in ".!?।,…":
@@ -760,9 +911,10 @@ def create_voice_studio_app(
     def auto_transcribe_to_box(
         voice_filename: Optional[str],
         ref_language: str,
+        asr_model_choice: str,
         clean_ref: bool,
     ) -> Tuple[str, str]:
-        """Run Whisper on the selected reference clip and populate ref_transcript_box for review."""
+        """Run ASR on the selected reference clip and populate ref_transcript_box for review."""
         if not voice_filename:
             return "", "Error: Select a reference voice first."
         ref_audio_path = os.path.join(REF_VOICES_DIR, voice_filename)
@@ -770,20 +922,81 @@ def create_voice_studio_app(
             return "", f"Error: Reference file not found at {ref_audio_path}"
 
         try:
-            effective_ref_path = get_prepared_ref_wav(ref_audio_path, clean_ref=clean_ref)
+            effective_ref_path, was_shortened = get_prepared_ref_wav(
+                ref_audio_path, clean_ref=clean_ref, auto_shorten_long=True
+            )
             lang_code = WHISPER_LANGUAGE_CODES.get(ref_language)
             transcript, from_cache = transcribe_audio(
-                effective_ref_path, whisper_model, device, language_code=lang_code
+                effective_ref_path,
+                whisper_model,
+                device,
+                language_code=lang_code,
+                asr_model_choice=asr_model_choice,
             )
             if not transcript:
-                return "", "Whisper returned empty text. Please type the reference transcript manually."
+                return "", "ASR returned empty text. Please type the reference transcript manually."
             cache_note = " (from cache)" if from_cache else ""
+            short_note = " (used best ~8.5s speech segment)" if was_shortened else ""
             return (
                 transcript,
-                f"Transcribed reference audio{cache_note}. Review/correct any Devanagari words before generating!",
+                f"Transcribed reference audio{cache_note}{short_note}. Review/correct any words if needed!",
             )
         except Exception as exc:
-            return "", f"Error during Whisper transcription: {exc}"
+            return "", f"Error during transcription: {exc}"
+
+    def create_best_8s_clip(
+        voice_filename: Optional[str],
+        ref_language: str,
+        asr_model_choice: str,
+    ) -> Tuple[dict, str, str]:
+        """Extract the cleanest ~8.5s speech clip, save it to Drive, and auto-transcribe it."""
+        ensure_directories()
+        if not voice_filename:
+            voices = get_available_voices()
+            return (
+                gr.update(choices=voices, value=voices[0] if voices else None),
+                "",
+                "Error: Select a reference voice file first.",
+            )
+
+        ref_audio_path = os.path.join(REF_VOICES_DIR, voice_filename)
+        if not os.path.isfile(ref_audio_path):
+            voices = get_available_voices()
+            return (
+                gr.update(choices=voices, value=voices[0] if voices else None),
+                "",
+                f"Error: Reference file not found at {ref_audio_path}",
+            )
+
+        stem = os.path.splitext(voice_filename)[0]
+        stem = re.sub(r"_8s$", "", stem)
+        target_filename = f"{stem}_8s.wav"
+        target_path = os.path.join(REF_VOICES_DIR, target_filename)
+
+        try:
+            clip_dur = extract_best_speech_clip(ref_audio_path, target_path, target_sec=8.5)
+            lang_code = WHISPER_LANGUAGE_CODES.get(ref_language)
+            transcript, _ = transcribe_audio(
+                target_path,
+                whisper_model,
+                device,
+                language_code=lang_code,
+                asr_model_choice=asr_model_choice,
+            )
+        except Exception as exc:
+            voices = get_available_voices()
+            return (
+                gr.update(choices=voices, value=voice_filename),
+                "",
+                f"Error extracting 8s clip: {exc}",
+            )
+
+        voices = get_available_voices()
+        return (
+            gr.update(choices=voices, value=target_filename),
+            transcript,
+            f"Saved clean {clip_dur:.1f}s reference clip to Drive: {target_path}. Review the transcript above before generating!",
+        )
 
     def generate_voice(
         language: str,
@@ -792,6 +1005,7 @@ def create_voice_studio_app(
         ref_transcript: str,
         target_text: str,
         ref_language: str,
+        asr_model_choice: str,
         speech_speed: float,
         cfg_strength: float,
         clean_ref: bool,
@@ -837,8 +1051,15 @@ def create_voice_studio_app(
         )
         progress(0.05, desc=f"Preparing reference audio (est. ~{est_min}-{est_max}s total)...")
 
+        manual_transcript = normalize_ref_text(ref_transcript)
         try:
-            effective_ref_path = get_prepared_ref_wav(ref_audio_path, clean_ref=clean_ref)
+            # If no manual transcript is provided and the clip is >11.5s, auto-extract the
+            # cleanest ~8.5s speech window so audio & auto-transcript stay 100% aligned.
+            effective_ref_path, was_auto_shortened = get_prepared_ref_wav(
+                ref_audio_path,
+                clean_ref=clean_ref,
+                auto_shorten_long=not bool(manual_transcript),
+            )
         except Exception as exc:
             return _error_return(
                 f"Error preparing reference audio: {exc}",
@@ -847,10 +1068,14 @@ def create_voice_studio_app(
 
         ref_duration = get_audio_duration_seconds(effective_ref_path)
         duration_warning = None
-        if ref_duration > 12.0:
+        if was_auto_shortened:
             duration_warning = (
-                f"⚠️ Reference audio is {ref_duration:.1f}s long. IndicF5 works best on 5–10s clips; "
-                "clips over 12s get trimmed internally and may cause fumbles or mismatched words."
+                f"ℹ️ Source clip was >11.5s, so the cleanest {ref_duration:.1f}s segment was auto-used. "
+                "Click '✂️ Best 8s Clip' to save it permanently to Drive."
+            )
+        elif ref_duration > 12.0:
+            duration_warning = (
+                f"⚠️ Reference audio is {ref_duration:.1f}s long. Click '✂️ Best 8s Clip' above to avoid internal clipping & fumbles!"
             )
             gr.Warning(duration_warning)
         elif 0.0 < ref_duration < 3.5:
@@ -859,28 +1084,32 @@ def create_voice_studio_app(
             )
             gr.Warning(duration_warning)
 
-        # Auto-transcribe with Whisper if the user left the transcript blank (cached per file).
-        transcript_text = normalize_ref_text(ref_transcript)
+        # Auto-transcribe if the user left the transcript blank (cached per file).
+        transcript_text = manual_transcript
         auto_transcribed = False
         transcript_cached = False
         if not transcript_text:
-            progress(0.2, desc="Checking/transcribing reference audio with Whisper...")
+            progress(0.2, desc=f"Transcribing reference audio ({asr_model_choice})...")
             try:
                 lang_code = WHISPER_LANGUAGE_CODES.get(ref_language)
                 raw_transcript, transcript_cached = transcribe_audio(
-                    effective_ref_path, whisper_model, device, language_code=lang_code
+                    effective_ref_path,
+                    whisper_model,
+                    device,
+                    language_code=lang_code,
+                    asr_model_choice=asr_model_choice,
                 )
                 transcript_text = normalize_ref_text(raw_transcript)
                 auto_transcribed = True
             except Exception as exc:
                 return _error_return(
-                    f"Error during Whisper transcription: {exc}",
-                    runtime_alert=f"🚨 Whisper Error: {exc}",
+                    f"Error during transcription: {exc}",
+                    runtime_alert=f"🚨 ASR Error: {exc}",
                 )
 
             if not transcript_text:
                 return _error_return(
-                    "Error: Whisper produced an empty transcript. Please enter the reference transcript manually."
+                    "Error: ASR produced an empty transcript. Please enter the reference transcript manually."
                 )
 
         # Run IndicF5 zero-shot voice cloning synthesis in clean FP32 precision.
@@ -1025,6 +1254,7 @@ def create_voice_studio_app(
                 scale=4,
             )
             refresh_button = gr.Button("🔄 Refresh Voices", scale=1)
+            extract_8s_button = gr.Button("✂️ Best 8s Clip", scale=1)
 
         with gr.Accordion("➕ Add New Reference Voice (Upload or Record)", open=False):
             with gr.Row():
@@ -1048,18 +1278,23 @@ def create_voice_studio_app(
             ref_transcript_box = gr.Textbox(
                 label="Reference Audio Transcript (Important for Accent & Flow)",
                 placeholder="Type exact Devanagari words spoken in the reference audio, or click Auto-Transcribe...",
-                info="Tip: Use accurate Marathi Devanagari here (matching the reference clip) for natural Marathi accent & flow.",
+                info="Tip: Use a 5–10s clip (or click '✂️ Best 8s Clip') with accurate Marathi Devanagari transcript for fumble-free flow.",
                 lines=2,
                 scale=4,
             )
             transcribe_btn = gr.Button("📝 Auto-Transcribe", scale=1)
 
-        with gr.Accordion("🎛️ Voice Flow & Accent Settings", open=False):
+        with gr.Accordion("🎛️ Voice Flow, Marathi ASR & Accent Settings", open=False):
             with gr.Row():
                 ref_lang_selector = gr.Dropdown(
                     choices=["Marathi", "Hindi", "English", "Auto-detect"],
                     value="Marathi",
-                    label="Reference Clip Spoken Language (for Whisper)",
+                    label="Reference Clip Spoken Language",
+                )
+                asr_model_selector = gr.Dropdown(
+                    choices=ASR_MODEL_CHOICES,
+                    value=DEFAULT_ASR_MODEL,
+                    label="Marathi Transcription Model",
                 )
                 speech_speed_slider = gr.Slider(
                     minimum=0.80,
@@ -1081,7 +1316,7 @@ def create_voice_studio_app(
                 )
 
         target_text_box = gr.Textbox(
-            label="Target Text to Speak (Write Marathi in देवनागरी for natural accent)",
+            label="Target Text to Speak (Marathi numbers like 2026 auto-convert to words!)",
             placeholder="उदा. नमस्कार! आज आपण आपल्या वैयक्तिक व्हॉइस स्टुडिओमध्ये मराठी आवाजाची चाचणी घेत आहोत.",
             lines=5,
         )
@@ -1121,6 +1356,12 @@ def create_voice_studio_app(
             outputs=[voice_dropdown, status_box],
         )
 
+        extract_8s_button.click(
+            fn=create_best_8s_clip,
+            inputs=[voice_dropdown, ref_lang_selector, asr_model_selector],
+            outputs=[voice_dropdown, ref_transcript_box, status_box],
+        )
+
         save_voice_button.click(
             fn=save_reference_voice,
             inputs=[new_voice_audio, new_voice_name],
@@ -1129,7 +1370,12 @@ def create_voice_studio_app(
 
         transcribe_btn.click(
             fn=auto_transcribe_to_box,
-            inputs=[voice_dropdown, ref_lang_selector, clean_ref_checkbox],
+            inputs=[
+                voice_dropdown,
+                ref_lang_selector,
+                asr_model_selector,
+                clean_ref_checkbox,
+            ],
             outputs=[ref_transcript_box, status_box],
         )
 
@@ -1158,6 +1404,7 @@ def create_voice_studio_app(
                 ref_transcript_box,
                 target_text_box,
                 ref_lang_selector,
+                asr_model_selector,
                 speech_speed_slider,
                 cfg_strength_slider,
                 clean_ref_checkbox,

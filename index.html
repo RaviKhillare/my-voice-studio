@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>My Personal Voice Cloning Studio — Launchpad</title>
+  <style>
+    :root {
+      --bg: #f4f6fb;
+      --card: #ffffff;
+      --text: #0b0f19;
+      --muted: #374151;
+      --border: #d1d5db;
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --accent: #0f766e;
+      --soft: #eef2ff;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Devanagari", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      padding: 20px 14px 48px;
+    }
+
+    .container {
+      max-width: 920px;
+      margin: 0 auto;
+    }
+
+    .hero {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 26px 24px;
+      box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+      margin-bottom: 18px;
+    }
+
+    .hero-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: 1.65rem;
+      color: var(--text);
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.98rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 18px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.96rem;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--text);
+      transition: transform 0.12s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .btn:hover {
+      background: #f9fafb;
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+      padding: 14px 24px;
+      font-size: 1.05rem;
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-hover);
+      color: #ffffff;
+    }
+
+    .btn-accent {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-accent:hover {
+      background: #115e59;
+      color: #ffffff;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 3px 10px rgba(15, 23, 42, 0.04);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .card h2 {
+      margin: 0 0 4px;
+      font-size: 1.08rem;
+      color: var(--text);
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+
+    .session-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+
+    .session-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+
+    .session-row input {
+      flex: 1 1 260px;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      font-size: 0.96rem;
+      color: var(--text);
+      background: #ffffff;
+    }
+
+    .tips {
+      background: var(--soft);
+      border: 1px solid #c7d2fe;
+      border-radius: 14px;
+      padding: 18px 20px;
+    }
+
+    .tips h2 {
+      margin: 0 0 8px;
+      font-size: 1.05rem;
+    }
+
+    .tips ul {
+      margin: 0;
+      padding-left: 20px;
+    }
+
+    .tips li {
+      margin-bottom: 6px;
+      font-size: 0.94rem;
+    }
+
+    .status-note {
+      margin-top: 8px;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    @media (max-width: 640px) {
+      body {
+        padding: 12px 10px 32px;
+      }
+      .hero {
+        padding: 18px 16px;
+      }
+      h1 {
+        font-size: 1.35rem;
+      }
+      .btn-primary {
+        width: 100%;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <section class="hero">
+      <div class="hero-top">
+        <div>
+          <h1>🎙️ Personal Voice Cloning Studio</h1>
+          <p class="subtitle">Marathi, Hindi &amp; English • AI4Bharat IndicF5 + Marathi ASR • Google Colab T4 GPU</p>
+        </div>
+        <a
+          class="btn btn-primary"
+          href="https://colab.research.google.com/github/RaviKhillare/my-voice-studio/blob/main/colab_launcher.ipynb"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          🚀 1-Click Start in Google Colab
+        </a>
+      </div>
+      <p class="status-note">
+        <strong>How to launch:</strong> Click <em>1-Click Start in Google Colab</em> above → press <strong>▶ Play</strong> (or <strong>Ctrl+F9</strong>) → open the <code>.gradio.live</code> link. Your Hugging Face key is auto-loaded from Google Drive!
+      </p>
+    </section>
+
+    <section class="session-box">
+      <h2 style="margin: 0 0 4px; font-size: 1.08rem;">🔗 Active Web UI Link (Quick Bookmark)</h2>
+      <p style="margin: 0; font-size: 0.92rem; color: var(--muted);">
+        Paste today's <code>https://xxxx.gradio.live</code> link from Colab here to reopen it anytime during your active session:
+      </p>
+      <div class="session-row">
+        <input id="gradioUrlInput" type="url" placeholder="https://xxxxxxxx.gradio.live" />
+        <button class="btn btn-accent" type="button" onclick="saveAndOpenLink()">Save &amp; Open App</button>
+        <button class="btn" type="button" onclick="clearSavedLink()">Clear</button>
+      </div>
+      <p id="savedStatus" class="status-note"></p>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <div>
+          <h2>📁 Reference Voices (Drive)</h2>
+          <p>Upload 5–10 sec clean voice clips (or longer clips and use ✂️ Best 8s Clip inside the app).</p>
+        </div>
+        <a class="btn" href="https://drive.google.com/drive/search?q=Reference_Voices" target="_blank" rel="noopener noreferrer">
+          Open Reference_Voices
+        </a>
+      </div>
+
+      <div class="card">
+        <div>
+          <h2>🎵 Generated Audio (Drive)</h2>
+          <p>Browse, listen, and download all generated 24kHz WAV voice outputs saved automatically.</p>
+        </div>
+        <a class="btn" href="https://drive.google.com/drive/search?q=Generated_Audio" target="_blank" rel="noopener noreferrer">
+          Open Generated_Audio
+        </a>
+      </div>
+
+      <div class="card">
+        <div>
+          <h2>🤗 IndicF5 &amp; HF Token</h2>
+          <p>Check model license status or generate/manage your Hugging Face Read Access Token.</p>
+        </div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <a class="btn" href="https://huggingface.co/ai4bharat/IndicF5" target="_blank" rel="noopener noreferrer">IndicF5 Model</a>
+          <a class="btn" href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener noreferrer">HF Tokens</a>
+        </div>
+      </div>
+
+      <div class="card">
+        <div>
+          <h2>💻 GitHub Repository</h2>
+          <p>View source code (`app.py`, `requirements.txt`, `colab_launcher.ipynb`) and latest updates.</p>
+        </div>
+        <a class="btn" href="https://github.com/RaviKhillare/my-voice-studio" target="_blank" rel="noopener noreferrer">
+          Open GitHub Repo
+        </a>
+      </div>
+    </section>
+
+    <section class="tips">
+      <h2>✨ Tips for Natural Marathi Accent &amp; Zero Fumbles</h2>
+      <ul>
+        <li><strong>Use a 5–10s clean reference clip:</strong> If your voice sample is longer than 12s, click <strong>✂️ Best 8s Clip</strong> inside the app — it automatically cuts the cleanest ~8.5s segment and transcribes it accurately.</li>
+        <li><strong>Verify the Marathi transcript:</strong> Use <strong>📝 Auto-Transcribe</strong> (powered by fine-tuned <em>Whisper Small Marathi</em>) and fix any misspelled Devanagari words before clicking Generate.</li>
+        <li><strong>Write Marathi in Devanagari:</strong> Enter target text in देवनागरी script (numbers like <code>2026</code> auto-convert to Marathi words!).</li>
+      </ul>
+    </section>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "voice_studio_gradio_url";
+    const input = document.getElementById("gradioUrlInput");
+    const statusEl = document.getElementById("savedStatus");
+
+    function renderSaved() {
+      const saved = localStorage.getItem(STORAGE_KEY) || "";
+      input.value = saved;
+      statusEl.textContent = saved
+        ? "Saved link ready: " + saved
+        : "No active session link saved yet.";
+    }
+
+    function saveAndOpenLink() {
+      const val = (input.value || "").trim();
+      if (!val || !val.startsWith("http")) {
+        statusEl.textContent = "Please paste a valid https://...gradio.live URL first.";
+        return;
+      }
+      localStorage.setItem(STORAGE_KEY, val);
+      renderSaved();
+      window.open(val, "_blank", "noopener,noreferrer");
+    }
+
+    function clearSavedLink() {
+      localStorage.removeItem(STORAGE_KEY);
+      renderSaved();
+    }
+
+    renderSaved();
+  </script>
+</body>
+</html>
