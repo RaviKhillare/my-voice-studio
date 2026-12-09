@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
+import unicodedata
 
 # Disable TensorFlow/Flax backends in transformers before importing it so Colab's
 # TensorFlow/ml_dtypes packages (built for NumPy 2.x) are not loaded alongside NumPy 1.x.
@@ -37,7 +38,8 @@ REF_VOICES_DIR = "/content/drive/MyDrive/Voice_Cloning_Studio/Reference_Voices"
 OUTPUT_AUDIO_DIR = "/content/drive/MyDrive/Voice_Cloning_Studio/Generated_Audio"
 
 INDICF5_MODEL_ID = "ai4bharat/IndicF5"
-WHISPER_MODEL_SIZE = "small"
+WHISPER_MODEL_SIZE = "turbo"
+WHISPER_FALLBACK_SIZE = "small"
 OUTPUT_SAMPLE_RATE = 24000
 SESSION_START_TIME = time.time()
 COLAB_SESSION_WARN_HOURS = 3.5
@@ -63,6 +65,11 @@ WHISPER_LANGUAGE_CODES: Dict[str, str] = {
     "Marathi": "mr",
     "Hindi": "hi",
     "English": "en",
+}
+WHISPER_INITIAL_PROMPTS: Dict[str, str] = {
+    "mr": "मराठी वाक्य. नमस्कार, आज आपण स्पष्ट मराठीत बोलत आहोत.",
+    "hi": "हिंदी वाक्य। नमस्ते, आज हम स्पष्ट हिंदी में बोल रहे हैं।",
+    "en": "Clear English speech.",
 }
 SPEED_MODES: Dict[str, int] = {
     "High Quality (32 steps — Natural Flow)": 32,
@@ -274,14 +281,20 @@ def load_models() -> Tuple[AutoModel, whisper.Whisper, str]:
     _warmup_indicf5(indicf5_model, device)
 
     print(f"Loading Whisper '{WHISPER_MODEL_SIZE}' model...")
-    whisper_model = whisper.load_model(WHISPER_MODEL_SIZE, device=device)
+    try:
+        whisper_model = whisper.load_model(WHISPER_MODEL_SIZE, device=device)
+    except Exception as exc:
+        print(
+            f"Whisper '{WHISPER_MODEL_SIZE}' unavailable ({exc}); falling back to '{WHISPER_FALLBACK_SIZE}'."
+        )
+        whisper_model = whisper.load_model(WHISPER_FALLBACK_SIZE, device=device)
 
     print("All models loaded successfully.")
     return indicf5_model, whisper_model, device
 
 
-def _trim_and_normalize_wav(wav_path: str) -> None:
-    """Trim leading/trailing silence, cap at 12s, and peak-normalize a mono WAV."""
+def _normalize_wav_volume(wav_path: str) -> None:
+    """Peak-normalize a mono WAV without truncating or dropping speech segments."""
     audio, sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
         audio = np.mean(audio, axis=1)
@@ -290,27 +303,21 @@ def _trim_and_normalize_wav(wav_path: str) -> None:
 
     peak = float(np.max(np.abs(audio)))
     if peak > 1e-4:
-        threshold = max(0.012, peak * 0.04)
-        active = np.where(np.abs(audio) > threshold)[0]
-        if len(active) > 0:
-            pad = int(0.12 * sr)
-            start = max(0, int(active[0]) - pad)
-            end = min(len(audio), int(active[-1]) + pad)
-            audio = audio[start:end]
-
-    max_samples = int(12.0 * sr)
-    if len(audio) > max_samples:
-        audio = audio[:max_samples]
-
-    peak_after = float(np.max(np.abs(audio)))
-    if peak_after > 1e-4:
-        audio = (audio / peak_after) * 0.90
+        audio = (audio / peak) * 0.90
 
     sf.write(wav_path, audio.astype(np.float32), samplerate=sr)
 
 
-def get_prepared_ref_wav(ref_audio_path: str, clean_ref: bool = True) -> str:
-    """Return a cached mono 24kHz WAV path (optionally silence-trimmed & normalized)."""
+def get_audio_duration_seconds(wav_path: str) -> float:
+    """Return audio duration in seconds (or 0.0 if unreadable)."""
+    try:
+        return float(sf.info(wav_path).duration)
+    except Exception:
+        return 0.0
+
+
+def get_prepared_ref_wav(ref_audio_path: str, clean_ref: bool = False) -> str:
+    """Return a cached mono 24kHz WAV path (optionally peak-normalized)."""
     if ref_audio_path.lower().endswith(".wav") and not clean_ref:
         return ref_audio_path
 
@@ -318,12 +325,12 @@ def get_prepared_ref_wav(ref_audio_path: str, clean_ref: bool = True) -> str:
     mtime_tag = int(os.path.getmtime(ref_audio_path))
     base_name = os.path.splitext(os.path.basename(ref_audio_path))[0]
     safe_base = re.sub(r"[^A-Za-z0-9_\-]+", "_", base_name)
-    mode_tag = "clean" if clean_ref else "raw"
+    mode_tag = "norm" if clean_ref else "raw"
     cached_wav = os.path.join(_WAV_CACHE_DIR, f"{safe_base}_{mtime_tag}_{mode_tag}.wav")
     if not os.path.isfile(cached_wav):
         convert_audio_to_wav(ref_audio_path, cached_wav)
         if clean_ref:
-            _trim_and_normalize_wav(cached_wav)
+            _normalize_wav_volume(cached_wav)
     return cached_wav
 
 
@@ -342,35 +349,54 @@ def transcribe_audio(
     transcribe_kwargs = {
         "fp16": (device == "cuda"),
         "task": "transcribe",
+        "condition_on_previous_text": False,
     }
     if language_code:
         transcribe_kwargs["language"] = language_code
+        if language_code in WHISPER_INITIAL_PROMPTS:
+            transcribe_kwargs["initial_prompt"] = WHISPER_INITIAL_PROMPTS[language_code]
 
     result = whisper_model.transcribe(audio_path, **transcribe_kwargs)
-    transcript = result.get("text", "").strip()
+    transcript = unicodedata.normalize("NFC", result.get("text", "")).strip()
     if transcript:
         _TRANSCRIPT_CACHE[cache_key] = transcript
     return transcript, False
 
 
+def normalize_ref_text(text: str) -> str:
+    """NFC-normalize reference transcript and ensure clean sentence-ending punctuation."""
+    cleaned = unicodedata.normalize("NFC", re.sub(r"\s+", " ", (text or "")).strip())
+    if not cleaned:
+        return ""
+    if cleaned[-1] not in ".!?।,…":
+        cleaned += "."
+    return cleaned
+
+
 def normalize_target_text(text: str, language: str) -> Tuple[str, Optional[str]]:
-    """Normalize punctuation/spacing for smooth prosody and warn on Romanized Marathi/Hindi."""
-    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    """Normalize Unicode/punctuation for IndicF5 and warn on Romanized text or digits."""
+    cleaned = unicodedata.normalize("NFC", re.sub(r"\s+", " ", (text or "")).strip())
     if not cleaned:
         return "", None
 
-    warning_tip = None
+    warnings_list: List[str] = []
     if language in ("Marathi", "Hindi"):
         has_devanagari = bool(re.search(r"[\u0900-\u097F]", cleaned))
         has_latin = bool(re.search(r"[A-Za-z]", cleaned))
         if not has_devanagari and has_latin:
-            warning_tip = (
+            warnings_list.append(
                 f"⚠️ Tip: You selected '{language}' but wrote in English/Roman letters. "
                 f"Write in Devanagari script (e.g. मराठीत लिहा) for natural {language} accent & flow."
             )
+        if re.search(r"[0-9\u0966-\u096F]", cleaned):
+            warnings_list.append(
+                "⚠️ Tip: Write numbers in words (e.g. 'दहा' instead of '10') so IndicF5 pronounces them clearly."
+            )
 
     if cleaned[-1] not in ".!?।,…":
-        cleaned += "।" if language in ("Marathi", "Hindi") else "."
+        cleaned += "।" if language == "Hindi" else "."
+
+    warning_tip = " ".join(warnings_list) if warnings_list else None
     return cleaned, warning_tip
 
 
@@ -383,40 +409,41 @@ def run_indicf5_inference(
     cfg_strength: float = 2.0,
     speed: float = 1.0,
 ) -> object:
-    """Run IndicF5 in clean FP32 precision with configurable ODE steps, CFG, and speed."""
-    forward_params = inspect.signature(indicf5_model.forward).parameters
-    extra_kwargs = {}
-    if "nfe_step" in forward_params:
-        extra_kwargs["nfe_step"] = nfe_step
-    if "cfg_strength" in forward_params:
-        extra_kwargs["cfg_strength"] = cfg_strength
-    if "speed" in forward_params:
-        extra_kwargs["speed"] = speed
-    if "sway_sampling_coef" in forward_params:
-        extra_kwargs["sway_sampling_coef"] = -1.0
-
-    # If IndicF5's wrapper forward() does not expose flow parameters directly, inject
-    # them cleanly into its infer_process call for this invocation only.
-    model_mod = sys.modules.get(indicf5_model.__class__.__module__)
-    orig_infer_process = (
-        getattr(model_mod, "infer_process", None)
-        if model_mod and len(extra_kwargs) < 4
-        else None
+    """Run IndicF5 natively in FP32, only overriding flow settings when customized."""
+    is_default = (
+        nfe_step == 32
+        and abs(cfg_strength - 2.0) < 1e-6
+        and abs(speed - 1.0) < 1e-6
     )
 
-    if orig_infer_process is not None:
-        def _patched_infer_process(*args, **kwargs):
-            kwargs["nfe_step"] = nfe_step
-            kwargs["cfg_strength"] = cfg_strength
-            kwargs["speed"] = speed
-            kwargs["sway_sampling_coef"] = -1.0
-            return orig_infer_process(*args, **kwargs)
+    forward_params = inspect.signature(indicf5_model.forward).parameters
+    extra_kwargs = {}
+    orig_infer_process = None
+    model_mod = None
 
-        setattr(model_mod, "infer_process", _patched_infer_process)
+    if not is_default:
+        if "nfe_step" in forward_params:
+            extra_kwargs["nfe_step"] = nfe_step
+        if "cfg_strength" in forward_params:
+            extra_kwargs["cfg_strength"] = cfg_strength
+        if "speed" in forward_params:
+            extra_kwargs["speed"] = speed
+
+        if len(extra_kwargs) < 3:
+            model_mod = sys.modules.get(indicf5_model.__class__.__module__)
+            orig_infer_process = (
+                getattr(model_mod, "infer_process", None) if model_mod else None
+            )
+            if orig_infer_process is not None:
+                def _patched_infer_process(*args, **kwargs):
+                    kwargs["nfe_step"] = nfe_step
+                    kwargs["cfg_strength"] = cfg_strength
+                    kwargs["speed"] = speed
+                    return orig_infer_process(*args, **kwargs)
+
+                setattr(model_mod, "infer_process", _patched_infer_process)
 
     try:
-        # Use full FP32 precision (not FP16 autocast) so Vocos phase & Flow Matching
-        # ODE integration remain crisp and free of robotic metallic artifacts.
         with torch.inference_mode():
             return indicf5_model(
                 target_text,
@@ -818,17 +845,32 @@ def create_voice_studio_app(
                 runtime_alert=f"⚠️ Audio conversion error: {exc}",
             )
 
+        ref_duration = get_audio_duration_seconds(effective_ref_path)
+        duration_warning = None
+        if ref_duration > 12.0:
+            duration_warning = (
+                f"⚠️ Reference audio is {ref_duration:.1f}s long. IndicF5 works best on 5–10s clips; "
+                "clips over 12s get trimmed internally and may cause fumbles or mismatched words."
+            )
+            gr.Warning(duration_warning)
+        elif 0.0 < ref_duration < 3.5:
+            duration_warning = (
+                f"⚠️ Reference audio is only {ref_duration:.1f}s long. Use a 5–10s clean speech clip for smooth Marathi flow."
+            )
+            gr.Warning(duration_warning)
+
         # Auto-transcribe with Whisper if the user left the transcript blank (cached per file).
-        transcript_text = (ref_transcript or "").strip()
+        transcript_text = normalize_ref_text(ref_transcript)
         auto_transcribed = False
         transcript_cached = False
         if not transcript_text:
             progress(0.2, desc="Checking/transcribing reference audio with Whisper...")
             try:
                 lang_code = WHISPER_LANGUAGE_CODES.get(ref_language)
-                transcript_text, transcript_cached = transcribe_audio(
+                raw_transcript, transcript_cached = transcribe_audio(
                     effective_ref_path, whisper_model, device, language_code=lang_code
                 )
+                transcript_text = normalize_ref_text(raw_transcript)
                 auto_transcribed = True
             except Exception as exc:
                 return _error_return(
@@ -889,13 +931,16 @@ def create_voice_studio_app(
         elapsed_sec = time.perf_counter() - start_time
         progress(1.0, desc=f"Done in {elapsed_sec:.1f}s!")
 
+        combined_warning = " | ".join(
+            w for w in (script_warning, duration_warning) if w
+        )
         cache_tag = " (cached)" if transcript_cached else ""
         transcript_note = (
             f"Auto-transcribed reference{cache_tag}: \"{transcript_text}\"\n"
             if auto_transcribed
             else ""
         )
-        warning_line = f"{script_warning}\n" if script_warning else ""
+        warning_line = f"{combined_warning}\n" if combined_warning else ""
         status_message = (
             f"{warning_line}"
             f"{transcript_note}"
@@ -906,7 +951,7 @@ def create_voice_studio_app(
             indicf5_model,
             device,
             force_hf_refresh=False,
-            runtime_alert=script_warning,
+            runtime_alert=combined_warning or None,
         )
         return output_path, status_message, status_md, notif_text
 
@@ -1031,8 +1076,8 @@ def create_voice_studio_app(
                     label="Pronunciation Clarity (CFG: 2.0 = Natural)",
                 )
                 clean_ref_checkbox = gr.Checkbox(
-                    value=True,
-                    label="Auto-Trim Silence & Normalize Reference Audio",
+                    value=False,
+                    label="Normalize Reference Volume (optional)",
                 )
 
         target_text_box = gr.Textbox(
