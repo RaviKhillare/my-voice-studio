@@ -9,6 +9,12 @@ from datetime import datetime
 import os
 from typing import List, Optional, Tuple
 
+# Disable TensorFlow/Flax backends in transformers before importing it so Colab's
+# TensorFlow/ml_dtypes packages (built for NumPy 2.x) are not loaded alongside NumPy 1.x.
+os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("USE_FLAX", "0")
+os.environ.setdefault("USE_TORCH", "1")
+
 import gradio as gr
 import numpy as np
 import soundfile as sf
