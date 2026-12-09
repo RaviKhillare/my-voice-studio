@@ -1,7 +1,7 @@
 git+https://github.com/ai4bharat/IndicF5.git
 gradio
 soundfile
-transformers
+transformers>=4.57.6,<5
 openai-whisper
 torch
 numpy
