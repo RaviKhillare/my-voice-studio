@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import List, Optional, Tuple
 
 # Disable TensorFlow/Flax backends in transformers before importing it so Colab's
@@ -295,11 +296,35 @@ def create_voice_studio_app(
             f"Reference voice added and saved to Google Drive: {target_path}",
         )
 
+    def estimate_generation_seconds(
+        target_text: str,
+        ref_transcript: str,
+    ) -> Tuple[int, int]:
+        """Estimate voice generation time range in seconds based on device and text length."""
+        char_count = len((target_text or "").strip())
+        needs_whisper = not (ref_transcript or "").strip()
+
+        if device == "cuda":
+            min_sec = 4 + int(char_count * 0.05) + (2 if needs_whisper else 0)
+            max_sec = 10 + int(char_count * 0.12) + (5 if needs_whisper else 0)
+        else:
+            min_sec = 25 + int(char_count * 0.4) + (8 if needs_whisper else 0)
+            max_sec = 60 + int(char_count * 0.9) + (18 if needs_whisper else 0)
+        return min_sec, max_sec
+
+    def format_time_estimate(target_text: str, ref_transcript: str) -> str:
+        """Render a concise estimated generation time string for the UI."""
+        min_sec, max_sec = estimate_generation_seconds(target_text, ref_transcript)
+        device_label = "T4 GPU" if device == "cuda" else "CPU"
+        whisper_note = " (includes Whisper auto-transcription)" if not (ref_transcript or "").strip() else ""
+        return f"⏱️ **Estimated Generation Time ({device_label}):** ~{min_sec}–{max_sec} sec{whisper_note}"
+
     def generate_voice(
         language: str,
         voice_filename: Optional[str],
         ref_transcript: str,
         target_text: str,
+        progress=gr.Progress(track_tqdm=True),
     ) -> Tuple[Optional[str], str]:
         """Generate cloned speech and save it as a 24kHz WAV file in Drive."""
         ensure_directories()
@@ -317,6 +342,10 @@ def create_voice_studio_app(
         cleaned_target_text = (target_text or "").strip()
         if not cleaned_target_text:
             return None, "Error: Please enter target text to speak."
+
+        start_time = time.perf_counter()
+        est_min, est_max = estimate_generation_seconds(cleaned_target_text, ref_transcript)
+        progress(0.05, desc=f"Preparing reference audio (est. ~{est_min}-{est_max}s total)...")
 
         # Convert non-WAV reference files (e.g. .mp3/.m4a/.ogg) to a temporary 24kHz WAV
         # for reliable loading with IndicF5 while keeping Drive files untouched.
@@ -338,6 +367,7 @@ def create_voice_studio_app(
             transcript_text = (ref_transcript or "").strip()
             auto_transcribed = False
             if not transcript_text:
+                progress(0.2, desc="Transcribing reference audio with Whisper...")
                 try:
                     transcript_text = transcribe_audio(
                         effective_ref_path, whisper_model, device
@@ -353,6 +383,7 @@ def create_voice_studio_app(
                     )
 
             # Run IndicF5 zero-shot voice cloning synthesis.
+            progress(0.45, desc=f"Generating voice with IndicF5 (est. ~{est_min}-{est_max}s)...")
             try:
                 with torch.inference_mode():
                     raw_audio = indicf5_model(
@@ -366,7 +397,9 @@ def create_voice_studio_app(
             if temp_wav_path and os.path.isfile(temp_wav_path):
                 os.remove(temp_wav_path)
 
+        progress(0.9, desc="Saving 24kHz WAV file to Google Drive...")
         audio_float32 = convert_to_float32(raw_audio)
+        audio_duration_sec = len(audio_float32) / float(OUTPUT_SAMPLE_RATE)
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_filename = f"{language}_{timestamp}.wav"
@@ -377,6 +410,9 @@ def create_voice_studio_app(
         except Exception as exc:
             return None, f"Error saving generated audio to Google Drive: {exc}"
 
+        elapsed_sec = time.perf_counter() - start_time
+        progress(1.0, desc=f"Done in {elapsed_sec:.1f}s!")
+
         transcript_note = (
             f"Auto-transcribed reference: \"{transcript_text}\"\n"
             if auto_transcribed
@@ -384,6 +420,7 @@ def create_voice_studio_app(
         )
         status_message = (
             f"{transcript_note}"
+            f"Generated in {elapsed_sec:.1f}s (Audio length: {audio_duration_sec:.1f}s)\n"
             f"Saved successfully to Google Drive: {output_path}"
         )
         return output_path, status_message
@@ -467,6 +504,8 @@ def create_voice_studio_app(
             lines=5,
         )
 
+        estimated_time_box = gr.Markdown(format_time_estimate("", ""))
+
         generate_button = gr.Button("🔊 Generate Voice", variant="primary")
 
         output_audio = gr.Audio(
@@ -475,9 +514,9 @@ def create_voice_studio_app(
             interactive=False,
         )
         status_box = gr.Textbox(
-            label="Status & Saved Google Drive Path",
+            label="Status, Generation Time & Saved Google Drive Path",
             interactive=False,
-            lines=2,
+            lines=3,
         )
 
         refresh_button.click(
@@ -490,6 +529,17 @@ def create_voice_studio_app(
             fn=save_reference_voice,
             inputs=[new_voice_audio, new_voice_name],
             outputs=[voice_dropdown, new_voice_audio, new_voice_name, status_box],
+        )
+
+        target_text_box.change(
+            fn=format_time_estimate,
+            inputs=[target_text_box, ref_transcript_box],
+            outputs=estimated_time_box,
+        )
+        ref_transcript_box.change(
+            fn=format_time_estimate,
+            inputs=[target_text_box, ref_transcript_box],
+            outputs=estimated_time_box,
         )
 
         generate_button.click(
