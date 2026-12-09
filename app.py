@@ -37,7 +37,7 @@ REF_VOICES_DIR = "/content/drive/MyDrive/Voice_Cloning_Studio/Reference_Voices"
 OUTPUT_AUDIO_DIR = "/content/drive/MyDrive/Voice_Cloning_Studio/Generated_Audio"
 
 INDICF5_MODEL_ID = "ai4bharat/IndicF5"
-WHISPER_MODEL_SIZE = "base"
+WHISPER_MODEL_SIZE = "small"
 OUTPUT_SAMPLE_RATE = 24000
 SESSION_START_TIME = time.time()
 COLAB_SESSION_WARN_HOURS = 3.5
@@ -59,13 +59,18 @@ SUPPORTED_AUDIO_EXTENSIONS = (
     ".webm",
 )
 SUPPORTED_LANGUAGES = ["Marathi", "Hindi", "English"]
-SPEED_MODES: Dict[str, int] = {
-    "Fast (16 steps — ~2x faster)": 16,
-    "Balanced (24 steps — Recommended)": 24,
-    "High Quality (32 steps)": 32,
+WHISPER_LANGUAGE_CODES: Dict[str, str] = {
+    "Marathi": "mr",
+    "Hindi": "hi",
+    "English": "en",
 }
-DEFAULT_SPEED_MODE = "Balanced (24 steps — Recommended)"
-_TRANSCRIPT_CACHE: Dict[Tuple[str, float], str] = {}
+SPEED_MODES: Dict[str, int] = {
+    "High Quality (32 steps — Natural Flow)": 32,
+    "Ultra Smooth (48 steps — Best Prosody)": 48,
+    "Fast Draft (20 steps)": 20,
+}
+DEFAULT_SPEED_MODE = "High Quality (32 steps — Natural Flow)"
+_TRANSCRIPT_CACHE: Dict[Tuple[str, float, Optional[str]], str] = {}
 _WAV_CACHE_DIR = os.path.join(tempfile.gettempdir(), "voice_studio_wav_cache")
 
 STUDIO_CSS = """
@@ -207,7 +212,7 @@ def _warmup_indicf5(indicf5_model: AutoModel, device: str) -> None:
         t = np.linspace(0.0, 0.6, int(OUTPUT_SAMPLE_RATE * 0.6), dtype=np.float32)
         sine = (0.05 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
         sf.write(tmp_wav, sine, samplerate=OUTPUT_SAMPLE_RATE)
-        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+        with torch.inference_mode():
             _ = indicf5_model(
                 "Hello.",
                 ref_audio_path=tmp_wav,
@@ -275,18 +280,50 @@ def load_models() -> Tuple[AutoModel, whisper.Whisper, str]:
     return indicf5_model, whisper_model, device
 
 
-def get_prepared_ref_wav(ref_audio_path: str) -> str:
-    """Return a cached mono 24kHz WAV path for non-WAV reference audio files."""
-    if ref_audio_path.lower().endswith(".wav"):
+def _trim_and_normalize_wav(wav_path: str) -> None:
+    """Trim leading/trailing silence, cap at 12s, and peak-normalize a mono WAV."""
+    audio, sr = sf.read(wav_path, dtype="float32")
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+    if len(audio) == 0:
+        return
+
+    peak = float(np.max(np.abs(audio)))
+    if peak > 1e-4:
+        threshold = max(0.012, peak * 0.04)
+        active = np.where(np.abs(audio) > threshold)[0]
+        if len(active) > 0:
+            pad = int(0.12 * sr)
+            start = max(0, int(active[0]) - pad)
+            end = min(len(audio), int(active[-1]) + pad)
+            audio = audio[start:end]
+
+    max_samples = int(12.0 * sr)
+    if len(audio) > max_samples:
+        audio = audio[:max_samples]
+
+    peak_after = float(np.max(np.abs(audio)))
+    if peak_after > 1e-4:
+        audio = (audio / peak_after) * 0.90
+
+    sf.write(wav_path, audio.astype(np.float32), samplerate=sr)
+
+
+def get_prepared_ref_wav(ref_audio_path: str, clean_ref: bool = True) -> str:
+    """Return a cached mono 24kHz WAV path (optionally silence-trimmed & normalized)."""
+    if ref_audio_path.lower().endswith(".wav") and not clean_ref:
         return ref_audio_path
 
     os.makedirs(_WAV_CACHE_DIR, exist_ok=True)
     mtime_tag = int(os.path.getmtime(ref_audio_path))
     base_name = os.path.splitext(os.path.basename(ref_audio_path))[0]
     safe_base = re.sub(r"[^A-Za-z0-9_\-]+", "_", base_name)
-    cached_wav = os.path.join(_WAV_CACHE_DIR, f"{safe_base}_{mtime_tag}.wav")
+    mode_tag = "clean" if clean_ref else "raw"
+    cached_wav = os.path.join(_WAV_CACHE_DIR, f"{safe_base}_{mtime_tag}_{mode_tag}.wav")
     if not os.path.isfile(cached_wav):
         convert_audio_to_wav(ref_audio_path, cached_wav)
+        if clean_ref:
+            _trim_and_normalize_wav(cached_wav)
     return cached_wav
 
 
@@ -294,18 +331,47 @@ def transcribe_audio(
     audio_path: str,
     whisper_model: whisper.Whisper,
     device: str,
+    language_code: Optional[str] = None,
 ) -> Tuple[str, bool]:
     """Transcribe reference audio with OpenAI Whisper, returning (text, from_cache)."""
     mtime = os.path.getmtime(audio_path)
-    cache_key = (audio_path, mtime)
+    cache_key = (audio_path, mtime, language_code)
     if cache_key in _TRANSCRIPT_CACHE:
         return _TRANSCRIPT_CACHE[cache_key], True
 
-    result = whisper_model.transcribe(audio_path, fp16=(device == "cuda"))
+    transcribe_kwargs = {
+        "fp16": (device == "cuda"),
+        "task": "transcribe",
+    }
+    if language_code:
+        transcribe_kwargs["language"] = language_code
+
+    result = whisper_model.transcribe(audio_path, **transcribe_kwargs)
     transcript = result.get("text", "").strip()
     if transcript:
         _TRANSCRIPT_CACHE[cache_key] = transcript
     return transcript, False
+
+
+def normalize_target_text(text: str, language: str) -> Tuple[str, Optional[str]]:
+    """Normalize punctuation/spacing for smooth prosody and warn on Romanized Marathi/Hindi."""
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if not cleaned:
+        return "", None
+
+    warning_tip = None
+    if language in ("Marathi", "Hindi"):
+        has_devanagari = bool(re.search(r"[\u0900-\u097F]", cleaned))
+        has_latin = bool(re.search(r"[A-Za-z]", cleaned))
+        if not has_devanagari and has_latin:
+            warning_tip = (
+                f"⚠️ Tip: You selected '{language}' but wrote in English/Roman letters. "
+                f"Write in Devanagari script (e.g. मराठीत लिहा) for natural {language} accent & flow."
+            )
+
+    if cleaned[-1] not in ".!?।,…":
+        cleaned += "।" if language in ("Marathi", "Hindi") else "."
+    return cleaned, warning_tip
 
 
 def run_indicf5_inference(
@@ -313,48 +379,45 @@ def run_indicf5_inference(
     target_text: str,
     ref_audio_path: str,
     ref_text: str,
-    device: str,
     nfe_step: int,
+    cfg_strength: float = 2.0,
+    speed: float = 1.0,
 ) -> object:
-    """Run IndicF5 with FP16 autocast on CUDA and configurable ODE steps (nfe_step)."""
+    """Run IndicF5 in clean FP32 precision with configurable ODE steps, CFG, and speed."""
     forward_params = inspect.signature(indicf5_model.forward).parameters
-    extra_kwargs = {"nfe_step": nfe_step} if "nfe_step" in forward_params else {}
+    extra_kwargs = {}
+    if "nfe_step" in forward_params:
+        extra_kwargs["nfe_step"] = nfe_step
+    if "cfg_strength" in forward_params:
+        extra_kwargs["cfg_strength"] = cfg_strength
+    if "speed" in forward_params:
+        extra_kwargs["speed"] = speed
+    if "sway_sampling_coef" in forward_params:
+        extra_kwargs["sway_sampling_coef"] = -1.0
 
-    # If IndicF5's wrapper forward() does not accept nfe_step directly, inject it
-    # cleanly into its infer_process call for this invocation only.
+    # If IndicF5's wrapper forward() does not expose flow parameters directly, inject
+    # them cleanly into its infer_process call for this invocation only.
     model_mod = sys.modules.get(indicf5_model.__class__.__module__)
     orig_infer_process = (
-        getattr(model_mod, "infer_process", None) if model_mod and not extra_kwargs else None
+        getattr(model_mod, "infer_process", None)
+        if model_mod and len(extra_kwargs) < 4
+        else None
     )
 
     if orig_infer_process is not None:
         def _patched_infer_process(*args, **kwargs):
             kwargs["nfe_step"] = nfe_step
+            kwargs["cfg_strength"] = cfg_strength
+            kwargs["speed"] = speed
+            kwargs["sway_sampling_coef"] = -1.0
             return orig_infer_process(*args, **kwargs)
 
         setattr(model_mod, "infer_process", _patched_infer_process)
 
     try:
+        # Use full FP32 precision (not FP16 autocast) so Vocos phase & Flow Matching
+        # ODE integration remain crisp and free of robotic metallic artifacts.
         with torch.inference_mode():
-            if device == "cuda":
-                try:
-                    with torch.amp.autocast("cuda", dtype=torch.float16):
-                        return indicf5_model(
-                            target_text,
-                            ref_audio_path=ref_audio_path,
-                            ref_text=ref_text,
-                            **extra_kwargs,
-                        )
-                except RuntimeError as exc:
-                    # Fallback to FP32 if a model/CUDA op refuses float16 autocast.
-                    if "half" in str(exc).lower() or "dtype" in str(exc).lower():
-                        return indicf5_model(
-                            target_text,
-                            ref_audio_path=ref_audio_path,
-                            ref_text=ref_text,
-                            **extra_kwargs,
-                        )
-                    raise
             return indicf5_model(
                 target_text,
                 ref_audio_path=ref_audio_path,
@@ -624,14 +687,14 @@ def create_voice_studio_app(
         """Estimate voice generation time range in seconds based on device, speed mode, and text length."""
         char_count = len((target_text or "").strip())
         needs_whisper = not (ref_transcript or "").strip()
-        nfe_step = SPEED_MODES.get(speed_mode, 24)
+        nfe_step = SPEED_MODES.get(speed_mode, 32)
         step_scale = nfe_step / 32.0
 
         if device == "cuda":
-            base_min = 3 + int(char_count * 0.04)
-            base_max = 8 + int(char_count * 0.10)
-            min_sec = max(2, int(base_min * step_scale)) + (2 if needs_whisper else 0)
-            max_sec = max(4, int(base_max * step_scale)) + (4 if needs_whisper else 0)
+            base_min = 4 + int(char_count * 0.05)
+            base_max = 10 + int(char_count * 0.12)
+            min_sec = max(3, int(base_min * step_scale)) + (2 if needs_whisper else 0)
+            max_sec = max(6, int(base_max * step_scale)) + (5 if needs_whisper else 0)
         else:
             base_min = 25 + int(char_count * 0.4)
             base_max = 60 + int(char_count * 0.9)
@@ -648,7 +711,7 @@ def create_voice_studio_app(
         min_sec, max_sec = estimate_generation_seconds(
             target_text, ref_transcript, speed_mode
         )
-        device_label = "T4 GPU FP16" if device == "cuda" else "CPU"
+        device_label = "T4 GPU FP32" if device == "cuda" else "CPU"
         whisper_note = " (first run includes Whisper auto-transcription; cached afterwards)" if not (ref_transcript or "").strip() else ""
         return f"⏱️ **Estimated Generation Time ({device_label}):** ~{min_sec}–{max_sec} sec{whisper_note}"
 
@@ -667,12 +730,44 @@ def create_voice_studio_app(
             gr.Warning(notifications_text.splitlines()[0])
         return status_md, notifications_text
 
+    def auto_transcribe_to_box(
+        voice_filename: Optional[str],
+        ref_language: str,
+        clean_ref: bool,
+    ) -> Tuple[str, str]:
+        """Run Whisper on the selected reference clip and populate ref_transcript_box for review."""
+        if not voice_filename:
+            return "", "Error: Select a reference voice first."
+        ref_audio_path = os.path.join(REF_VOICES_DIR, voice_filename)
+        if not os.path.isfile(ref_audio_path):
+            return "", f"Error: Reference file not found at {ref_audio_path}"
+
+        try:
+            effective_ref_path = get_prepared_ref_wav(ref_audio_path, clean_ref=clean_ref)
+            lang_code = WHISPER_LANGUAGE_CODES.get(ref_language)
+            transcript, from_cache = transcribe_audio(
+                effective_ref_path, whisper_model, device, language_code=lang_code
+            )
+            if not transcript:
+                return "", "Whisper returned empty text. Please type the reference transcript manually."
+            cache_note = " (from cache)" if from_cache else ""
+            return (
+                transcript,
+                f"Transcribed reference audio{cache_note}. Review/correct any Devanagari words before generating!",
+            )
+        except Exception as exc:
+            return "", f"Error during Whisper transcription: {exc}"
+
     def generate_voice(
         language: str,
         speed_mode: str,
         voice_filename: Optional[str],
         ref_transcript: str,
         target_text: str,
+        ref_language: str,
+        speech_speed: float,
+        cfg_strength: float,
+        clean_ref: bool,
         progress=gr.Progress(track_tqdm=True),
     ) -> Tuple[Optional[str], str, str, str]:
         """Generate cloned speech and save it as a 24kHz WAV file in Drive."""
@@ -701,19 +796,22 @@ def create_voice_studio_app(
                 runtime_alert=f"🚨 Google Drive reference file missing: {ref_audio_path}",
             )
 
-        cleaned_target_text = (target_text or "").strip()
-        if not cleaned_target_text:
+        normalized_target, script_warning = normalize_target_text(target_text, language)
+        if not normalized_target:
             return _error_return("Error: Please enter target text to speak.")
 
-        nfe_step = SPEED_MODES.get(speed_mode, 24)
+        if script_warning:
+            gr.Warning(script_warning)
+
+        nfe_step = SPEED_MODES.get(speed_mode, 32)
         start_time = time.perf_counter()
         est_min, est_max = estimate_generation_seconds(
-            cleaned_target_text, ref_transcript, speed_mode
+            normalized_target, ref_transcript, speed_mode
         )
         progress(0.05, desc=f"Preparing reference audio (est. ~{est_min}-{est_max}s total)...")
 
         try:
-            effective_ref_path = get_prepared_ref_wav(ref_audio_path)
+            effective_ref_path = get_prepared_ref_wav(ref_audio_path, clean_ref=clean_ref)
         except Exception as exc:
             return _error_return(
                 f"Error preparing reference audio: {exc}",
@@ -727,8 +825,9 @@ def create_voice_studio_app(
         if not transcript_text:
             progress(0.2, desc="Checking/transcribing reference audio with Whisper...")
             try:
+                lang_code = WHISPER_LANGUAGE_CODES.get(ref_language)
                 transcript_text, transcript_cached = transcribe_audio(
-                    effective_ref_path, whisper_model, device
+                    effective_ref_path, whisper_model, device, language_code=lang_code
                 )
                 auto_transcribed = True
             except Exception as exc:
@@ -742,19 +841,20 @@ def create_voice_studio_app(
                     "Error: Whisper produced an empty transcript. Please enter the reference transcript manually."
                 )
 
-        # Run IndicF5 zero-shot voice cloning synthesis with FP16 autocast & selected steps.
+        # Run IndicF5 zero-shot voice cloning synthesis in clean FP32 precision.
         progress(
             0.45,
-            desc=f"Generating voice ({nfe_step} steps, est. ~{est_min}-{est_max}s)...",
+            desc=f"Generating natural speech ({nfe_step} steps, est. ~{est_min}-{est_max}s)...",
         )
         try:
             raw_audio = run_indicf5_inference(
                 indicf5_model,
-                cleaned_target_text,
+                normalized_target,
                 effective_ref_path,
                 transcript_text,
-                device=device,
                 nfe_step=nfe_step,
+                cfg_strength=float(cfg_strength),
+                speed=float(speech_speed),
             )
         except Exception as exc:
             err_str = str(exc)
@@ -795,12 +895,19 @@ def create_voice_studio_app(
             if auto_transcribed
             else ""
         )
+        warning_line = f"{script_warning}\n" if script_warning else ""
         status_message = (
+            f"{warning_line}"
             f"{transcript_note}"
-            f"Generated in {elapsed_sec:.1f}s ({nfe_step} steps | Audio length: {audio_duration_sec:.1f}s)\n"
+            f"Generated in {elapsed_sec:.1f}s ({nfe_step} steps, speed {speech_speed:.2f}x | Audio length: {audio_duration_sec:.1f}s)\n"
             f"Saved successfully to Google Drive: {output_path}"
         )
-        status_md, notif_text = refresh_system_status(force_hf_refresh=False)
+        status_md, notif_text = build_system_health_report(
+            indicf5_model,
+            device,
+            force_hf_refresh=False,
+            runtime_alert=script_warning,
+        )
         return output_path, status_message, status_md, notif_text
 
     initial_voices = get_available_voices()
@@ -854,13 +961,13 @@ def create_voice_studio_app(
             language_selector = gr.Radio(
                 choices=SUPPORTED_LANGUAGES,
                 value="Marathi",
-                label="Language",
+                label="Target Output Language",
                 scale=1,
             )
             speed_selector = gr.Radio(
                 choices=list(SPEED_MODES.keys()),
                 value=DEFAULT_SPEED_MODE,
-                label="⚡ Generation Speed / Quality",
+                label="🎛️ Quality / Speed Mode",
                 scale=2,
             )
 
@@ -874,10 +981,10 @@ def create_voice_studio_app(
             )
             refresh_button = gr.Button("🔄 Refresh Voices", scale=1)
 
-        with gr.Accordion("➕ Add New Reference Voice (Upload or Record)", open=True):
+        with gr.Accordion("➕ Add New Reference Voice (Upload or Record)", open=False):
             with gr.Row():
                 new_voice_audio = gr.Audio(
-                    label="Upload or Record Audio (5–10 sec)",
+                    label="Upload or Record Audio (5–10 sec clean speech)",
                     sources=["upload", "microphone"],
                     type="filepath",
                     scale=3,
@@ -892,16 +999,45 @@ def create_voice_studio_app(
                         variant="secondary",
                     )
 
-        ref_transcript_box = gr.Textbox(
-            label="Reference Audio Transcript",
-            placeholder="Type the exact words spoken in the reference audio...",
-            info="Note: If left blank, Whisper will automatically transcribe once and cache it for fast reuse.",
-            lines=2,
-        )
+        with gr.Row():
+            ref_transcript_box = gr.Textbox(
+                label="Reference Audio Transcript (Important for Accent & Flow)",
+                placeholder="Type exact Devanagari words spoken in the reference audio, or click Auto-Transcribe...",
+                info="Tip: Use accurate Marathi Devanagari here (matching the reference clip) for natural Marathi accent & flow.",
+                lines=2,
+                scale=4,
+            )
+            transcribe_btn = gr.Button("📝 Auto-Transcribe", scale=1)
+
+        with gr.Accordion("🎛️ Voice Flow & Accent Settings", open=False):
+            with gr.Row():
+                ref_lang_selector = gr.Dropdown(
+                    choices=["Marathi", "Hindi", "English", "Auto-detect"],
+                    value="Marathi",
+                    label="Reference Clip Spoken Language (for Whisper)",
+                )
+                speech_speed_slider = gr.Slider(
+                    minimum=0.80,
+                    maximum=1.20,
+                    value=1.00,
+                    step=0.05,
+                    label="Speech Speed (1.0 = Natural)",
+                )
+                cfg_strength_slider = gr.Slider(
+                    minimum=1.2,
+                    maximum=3.0,
+                    value=2.0,
+                    step=0.1,
+                    label="Pronunciation Clarity (CFG: 2.0 = Natural)",
+                )
+                clean_ref_checkbox = gr.Checkbox(
+                    value=True,
+                    label="Auto-Trim Silence & Normalize Reference Audio",
+                )
 
         target_text_box = gr.Textbox(
-            label="Target Text to Speak",
-            placeholder="Enter the Marathi, Hindi, or English text you want the cloned voice to speak...",
+            label="Target Text to Speak (Write Marathi in देवनागरी for natural accent)",
+            placeholder="उदा. नमस्कार! आज आपण आपल्या वैयक्तिक व्हॉइस स्टुडिओमध्ये मराठी आवाजाची चाचणी घेत आहोत.",
             lines=5,
         )
 
@@ -946,6 +1082,12 @@ def create_voice_studio_app(
             outputs=[voice_dropdown, new_voice_audio, new_voice_name, status_box],
         )
 
+        transcribe_btn.click(
+            fn=auto_transcribe_to_box,
+            inputs=[voice_dropdown, ref_lang_selector, clean_ref_checkbox],
+            outputs=[ref_transcript_box, status_box],
+        )
+
         target_text_box.change(
             fn=format_time_estimate,
             inputs=[target_text_box, ref_transcript_box, speed_selector],
@@ -970,6 +1112,10 @@ def create_voice_studio_app(
                 voice_dropdown,
                 ref_transcript_box,
                 target_text_box,
+                ref_lang_selector,
+                speech_speed_slider,
+                cfg_strength_slider,
+                clean_ref_checkbox,
             ],
             outputs=[output_audio, status_box, system_status_md, notifications_box],
         )
